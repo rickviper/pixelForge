@@ -9,7 +9,7 @@ TMP="/tmp/${NAME}"
 rm -rf "$TMP" "${NAME}.zip"
 mkdir -p "$TMP" uploads outputs
 touch uploads/.gitkeep outputs/.gitkeep
-cp -r backend frontend assets pyproject.toml README.md run.sh desktop.py \
+cp -r backend frontend assets docs tests pyproject.toml uv.lock README.md run.sh desktop.py \
   pixelforge.spec build_windows.ps1 build_windows.sh requirements-desktop.txt \
   Dockerfile docker-compose.yml .dockerignore "$TMP/"
 mkdir -p "$TMP/weights" && touch "$TMP/weights/.gitkeep"

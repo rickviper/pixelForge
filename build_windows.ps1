@@ -62,6 +62,7 @@ $Dist = Join-Path $PSScriptRoot "dist\PixelForge"
 $Exe = Join-Path $Dist "PixelForge.exe"
 if (-not (Test-Path $Exe)) { throw "Build finished but $Exe is missing" }
 
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "docs") -Destination $Dist -Recurse -Force
 Copy-Item (Join-Path $PSScriptRoot "README.md") (Join-Path $Dist "README.md") -Force
 @"
 PixelForge portable build
@@ -89,7 +90,7 @@ if (-not $SkipSelftest) {
     Write-Step "Self-test (server + device + one GPU upscale)"
     $TestData = Join-Path $PSScriptRoot "dist\selftest-data"
     if (Test-Path $TestData) { Remove-Item -Recurse -Force $TestData }
-    $proc = Start-Process -FilePath $Exe -ArgumentList "--selftest-upscale --data-dir `"$TestData`"" -PassThru
+    $proc = Start-Process -FilePath $Exe -ArgumentList "--selftest-upscale --data-dir `"$TestData`"" -WindowStyle Hidden -PassThru
     if (-not $proc.WaitForExit(600000)) {
         $proc.Kill()
         throw "Self-test timed out after 10 minutes"

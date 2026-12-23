@@ -1,7 +1,6 @@
 """FastAPI backend for AI Image Upscaler."""
 from __future__ import annotations
 import hmac
-import io
 import json
 import logging
 import os
@@ -12,18 +11,17 @@ import uuid
 import zipfile
 from pathlib import Path
 from urllib.parse import quote
-import sys as _sys
-_sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cv2
 import numpy as np
+from PIL.ImageOps import exif_transpose
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
-from upscaler_engine import (
+from .upscaler_engine import (
     MODEL_REGISTRY, get_device_info, upscale_ai, upscale_classical, post_process_bgr,
 )
 
@@ -41,6 +39,9 @@ SHUTDOWN_EVENT = threading.Event()
 
 # Refuse absurd inputs instead of letting Pillow/torch run out of memory.
 MAX_INPUT_PIXELS = 80_000_000
+# Bound the final raster as well as the source. Even a 12 MP photo becomes
+# 192 MP at 4x. Pillow's input bomb check must stay enabled for uploads.
+MAX_OUTPUT_PIXELS = 200_000_000
 
 # One line per job: makes "why is this slow?" answerable from the log without
 # the API response or the UI.
@@ -137,11 +138,10 @@ def _merge_alpha(out_pil: Image.Image, alpha: Image.Image, output_format: str) -
     if alpha.size != out_pil.size:
         alpha = alpha.resize(out_pil.size, Image.LANCZOS)
     if output_format in ("PNG", "WEBP"):
-        out_pil = out_pil.convert("RGBA")
         out_pil.putalpha(alpha)
         return out_pil
     canvas = Image.new("RGB", out_pil.size, (255, 255, 255))
-    canvas.paste(out_pil.convert("RGB"), (0, 0), alpha)
+    canvas.paste(out_pil, (0, 0), alpha)
     return canvas
 
 
@@ -185,7 +185,7 @@ def ping():
     """Cheap liveness probe used by the desktop launcher (does not import torch)."""
     return {
         "app": "pixelforge", "version": app.version, "desktop": DESKTOP,
-        "pid": os.getpid(), "instance": DESKTOP_TOKEN,
+        "pid": os.getpid(),
     }
 
 
@@ -194,9 +194,7 @@ def shutdown(request: Request):
     """Stop the packaged desktop app (browser-fallback quit button)."""
     if not DESKTOP:
         raise HTTPException(404, "Not found")
-    token = request.headers.get("x-pixelforge-token", "")
-    if DESKTOP_TOKEN and not hmac.compare_digest(token, DESKTOP_TOKEN):
-        raise HTTPException(403, "Forbidden")
+    _require_desktop_token(request)
     SHUTDOWN_EVENT.set()
     return {"ok": True}
 
@@ -226,7 +224,7 @@ def service_worker():
 @app.get("/icons/{fname}")
 def icon(fname: str):
     p = FRONTEND / "icons" / Path(fname).name
-    if not p.exists() or not p.is_file():
+    if p.is_symlink() or not p.is_file():
         raise HTTPException(404, "Not found")
     return FileResponse(str(p))
 
@@ -279,15 +277,17 @@ def upscale(
     force_classical: bool = Form(False),
     _token: None = Depends(_require_desktop_token),
 ):
-    t_start = time.time()
-    raw = file.file.read()
-    if not raw:
+    t_start = time.perf_counter()
+    # UploadFile is already a seekable spooled file, possibly on disk.
+    stream = file.file
+    size = stream.seek(0, os.SEEK_END)
+    if not size:
         raise HTTPException(400, "Empty file")
-    if len(raw) > 50 * 1024 * 1024:
+    if size > 50 * 1024 * 1024:
         raise HTTPException(400, "File too large (max 50MB)")
-
+    stream.seek(0)
     try:
-        orig_pil = Image.open(io.BytesIO(raw))
+        orig_pil = Image.open(stream)
     except Exception:
         raise HTTPException(400, "Not a valid image (use PNG/JPG/WEBP)")
 
@@ -298,6 +298,11 @@ def upscale(
             f"Image too large ({orig_pil.width}x{orig_pil.height}). "
             f"Maximum is {max_pixels // 1_000_000} megapixels.",
         )
+    scale = min(4.0, max(1.0, scale))
+    if int(orig_pil.width * scale) * int(orig_pil.height * scale) > MAX_OUTPUT_PIXELS:
+        raise HTTPException(400, "Output exceeds 200 megapixels. Reduce the scale or input size.")
+    if output_format.upper() == "WEBP" and int(max(orig_pil.size) * scale) > 16383:
+        raise HTTPException(400, "WebP dimensions cannot exceed 16383 pixels. Use PNG or JPEG.")
     try:
         orig_pil.load()
     except Exception:
@@ -309,18 +314,15 @@ def upscale(
     # pixels we actually process, and exif_transpose also drops the
     # Orientation tag so viewers will not rotate the result a second time.
     try:
-        from PIL.ImageOps import exif_transpose
-
-        orig_pil = exif_transpose(orig_pil)
+        exif_transpose(orig_pil, in_place=True)
     except Exception:
         pass
 
     orig_info = _image_info(
-        orig_pil, len(raw), file.filename or "image", fmt=source_format
+        orig_pil, size, file.filename or "image", fmt=source_format
     )
 
-    # Keep EXIF only when asked; the transposed copy's EXIF already has the
-    # Orientation tag removed.
+    # Keep EXIF only when asked, after applying orientation.
     exif_bytes = None
     if keep_exif and "exif" in orig_pil.info:
         exif_bytes = orig_pil.info["exif"]
@@ -335,20 +337,14 @@ def upscale(
 
     # Preserve transparency (PNG/WEBP logos, stickers, cut-outs).
     alpha = None
-    try:
-        if orig_pil.mode in ("RGBA", "LA", "PA") or (
-            orig_pil.mode == "P" and "transparency" in orig_pil.info
-        ):
-            alpha = orig_pil.convert("RGBA").getchannel("A")
-    except Exception:
-        alpha = None
+    if "A" in orig_pil.getbands():
+        alpha = orig_pil.getchannel("A")
+    elif "transparency" in orig_pil.info:
+        alpha = orig_pil.convert("RGBA").getchannel("A")
 
-    rgb_pil = orig_pil.convert("RGB")
-
-    scale = float(scale)
-    if scale not in (2, 3, 4):
-        # allow any 1..4 but clamp
-        scale = min(4.0, max(1.0, scale))
+    rgb_pil = orig_pil if orig_pil.mode == "RGB" else orig_pil.convert("RGB")
+    target_size = tuple(int(n * scale) for n in rgb_pil.size)
+    del orig_pil
     output_format = (output_format or "PNG").upper()
     if output_format not in ("PNG", "JPEG", "JPG", "WEBP"):
         output_format = "PNG"
@@ -361,7 +357,9 @@ def upscale(
     denoise = min(1.0, max(0.0, float(denoise)))
     sharpen = min(1.0, max(0.0, float(sharpen)))
 
-    dev = get_device_info()
+    # Classical processing runs on the CPU and never needs a torch import.
+    cpu = {"device": "cpu", "device_label": "CPU"}
+    dev = cpu if force_classical else get_device_info()
     device = dev.get("device", "cpu")
     use_fp16 = bool(use_fp16 and device == "cuda")
 
@@ -374,14 +372,15 @@ def upscale(
     out_pil = None
     err_note = None
 
-    img_bgr = cv2.cvtColor(np.array(rgb_pil), cv2.COLOR_RGB2BGR)
-
-    if not force_classical:
+    if not force_classical and rgb_pil.width * rgb_pil.height * netscale**2 > MAX_OUTPUT_PIXELS:
+        err_note = "Native AI output exceeds 200 megapixels, used classical fallback."
+    elif not force_classical:
         try:
+            img_bgr = cv2.cvtColor(np.asarray(rgb_pil), cv2.COLOR_RGB2BGR)
             out_bgr, elapsed = upscale_ai(
                 img_bgr, model_key=model, tile=tile,
                 device=device, fp16=use_fp16, face_enhance=face_enhance)
-            out_bgr = post_process_bgr(out_bgr, scale, netscale, denoise, sharpen)
+            out_bgr = post_process_bgr(out_bgr, target_size, denoise, sharpen)
             out_pil = Image.fromarray(cv2.cvtColor(out_bgr, cv2.COLOR_BGR2RGB))
             method = "realesrgan-gpu" if device == "cuda" else f"realesrgan-{device}"
             if face_enhance:
@@ -395,13 +394,17 @@ def upscale(
             _traceback.print_exc()
             err_note = f"AI engine failed ({type(e).__name__}: {str(e)[:200]}), used classical fallback."
             out_pil = None
+        finally:
+            img_bgr = out_bgr = None
 
     if out_pil is None:
-        t0 = time.time()
+        t0 = time.perf_counter()
         out_pil = upscale_classical(rgb_pil, scale, denoise, sharpen)
-        elapsed = time.time() - t0
+        elapsed = time.perf_counter() - t0
         method = "classical-lanczos"
+        dev, device, use_fp16, face_enhance = cpu, "cpu", False, False
 
+    del rgb_pil
     if alpha is not None:
         out_pil = _merge_alpha(out_pil, alpha, output_format)
 
@@ -417,7 +420,8 @@ def upscale(
     elif output_format == "WEBP":
         save_kwargs = {"quality": int(jpeg_quality), "method": 6}
     elif output_format == "PNG":
-        save_kwargs = {"optimize": True}
+        # Lossless, without the expensive exhaustive PNG compression search.
+        save_kwargs = {"compress_level": 3}
     if exif_bytes:
         # PNG/JPEG/WEBP all support EXIF in Pillow; the Orientation tag was
         # already removed by exif_transpose().
@@ -435,12 +439,13 @@ def upscale(
         out_pil.save(out_path, output_format, **save_kwargs)
 
     out_bytes = out_path.stat().st_size
-    # re-open to get true saved format info
-    with Image.open(out_path) as chk:
-        chk.load()
-        new_info = _image_info(chk, out_bytes, out_name)
+    # Describe the pixels just encoded. Reopening a large result can hit
+    # Pillow's decompression limit and used to decode the entire image again.
+    new_info = _image_info(out_pil, out_bytes, out_name, fmt=output_format)
+    new_info["dpi"] = (f"{round(dpi[0])}x{round(dpi[1])} DPI"
+                       if "dpi" in save_kwargs else "—")
 
-    total = round(time.time() - t_start, 2)
+    total = round(time.perf_counter() - t_start, 2)
     ratio = round(new_info["width"] / orig_info["width"], 2) if orig_info["width"] else 0
     download_url = f"/api/download/{quote(disk_name, safe='')}"
 
@@ -480,7 +485,7 @@ def upscale(
 @app.get("/api/download/{fname}")
 def download(fname: str):
     p = OUTPUTS / Path(fname).name
-    if not p.exists() or not p.is_file():
+    if p.is_symlink() or not p.is_file():
         raise HTTPException(404, "Not found")
     return FileResponse(str(p), filename=_public_name(p.name))
 
@@ -493,12 +498,16 @@ def batch_zip(payload: dict, _token: None = Depends(_require_desktop_token)):
         raise HTTPException(400, "No files")
 
     paths = []
-    for entry in files[:50]:
-        p = OUTPUTS / Path(str(entry)).name
-        if p.is_file():
-            paths.append(p)
-    if not paths:
-        raise HTTPException(400, "No matching files")
+    seen = set()
+    for entry in files:
+        if not isinstance(entry, str) or Path(entry).name != entry or _BAD_FILENAME_CHARS.search(entry):
+            raise HTTPException(400, "Invalid file name")
+        p = OUTPUTS / entry
+        if (p.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}
+                or p in seen or p.is_symlink() or not p.is_file()):
+            raise HTTPException(400, "Missing, duplicate or invalid image")
+        seen.add(p)
+        paths.append(p)
 
     zid = uuid.uuid4().hex[:8]
     zpath = OUTPUTS / f"batch_{zid}.zip"
@@ -511,16 +520,19 @@ def batch_zip(payload: dict, _token: None = Depends(_require_desktop_token)):
                 old.unlink()
         except OSError:
             pass
-    used: set = set()
-    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+    used: set[str] = set()
+    next_number: dict[str, int] = {}
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
         for p in paths:
             arc = _public_name(p.name)
             # de-duplicate entry names when originals share a filename
-            n = 1
+            key = arc.casefold()
+            n = next_number.get(key, 1)
             base, suffix = arc.rsplit(".", 1) if "." in arc else (arc, "")
-            while arc in used:
+            while arc.casefold() in used:
                 n += 1
                 arc = f"{base} ({n}).{suffix}" if suffix else f"{base} ({n})"
-            used.add(arc)
+            next_number[key] = n
+            used.add(arc.casefold())
             z.write(p, arcname=arc)
     return {"zip_url": f"/api/download/{quote(zpath.name, safe='')}"}

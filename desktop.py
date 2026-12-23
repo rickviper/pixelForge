@@ -210,7 +210,7 @@ def wait_for_server(
             raise RuntimeError("Backend server thread stopped before it was ready")
         try:
             payload = http_json(url, timeout=3.0)
-            if payload.get("app") == "pixelforge":
+            if payload.get("app") == "pixelforge" and payload.get("pid") == os.getpid():
                 return payload
         except Exception as exc:  # connection refused while starting
             last_error = exc
@@ -228,7 +228,8 @@ def read_instance(data_dir: Path) -> Optional[dict[str, Any]]:
         if info.get("app") != APP_NAME:
             return None
         payload = http_json(f"http://{HOST}:{int(info['port'])}/api/ping", timeout=0.75)
-        if payload.get("instance") == info.get("token"):
+        if (payload.get("app") == "pixelforge" and payload.get("desktop")
+                and payload.get("pid") == info.get("pid") and info.get("token")):
             return info
     except Exception:
         pass

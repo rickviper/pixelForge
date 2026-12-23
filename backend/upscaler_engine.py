@@ -10,24 +10,13 @@ import cv2
 import numpy as np
 from PIL import Image, ImageFilter
 
-# Compatibility: basicsr 1.4.2 imports torchvision.transforms.functional_tensor,
-# removed in torchvision>=0.19. Inject a shim so AI imports work on new torch.
-try:
-    import sys as _sys_compat
-    if "torchvision.transforms.functional_tensor" not in _sys_compat.modules:
-        try:
-            import torchvision.transforms.functional_tensor  # noqa: F401
-        except Exception:
-            try:
-                from types import ModuleType as _ModuleType
-                import torchvision.transforms.functional as _tvf
-                _shim = _ModuleType("torchvision.transforms.functional_tensor")
-                _shim.rgb_to_grayscale = _tvf.rgb_to_grayscale
-                _sys_compat.modules["torchvision.transforms.functional_tensor"] = _shim
-            except Exception:
-                pass
-except Exception:
-    pass
+
+def _prepare_torchvision():
+    """BasicSR imports the old module name. Defer torch until AI is needed."""
+    import sys
+    import torchvision.transforms.functional as functional
+    sys.modules.setdefault("torchvision.transforms.functional_tensor", functional)
+
 
 WEIGHTS_DIR = Path(
     os.environ.get("PIXELFORGE_WEIGHTS_DIR")
@@ -40,7 +29,6 @@ MODEL_REGISTRY = {
         "file": "RealESRGAN_x4plus.pth",
         "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
         "netscale": 4,
-        "model_class": "RRDBNet",
         "params": dict(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4),
         "default_tile": 256,
         "description": "Best all-round. People, landscapes, product shots.",
@@ -50,7 +38,6 @@ MODEL_REGISTRY = {
         "file": "RealESRNet_x4plus.pth",
         "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.1/RealESRNet_x4plus.pth",
         "netscale": 4,
-        "model_class": "RRDBNet",
         "params": dict(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4),
         "default_tile": 256,
         "description": "More faithful to original, fewer AI details.",
@@ -58,10 +45,9 @@ MODEL_REGISTRY = {
     "realesrgan-x4plus-anime": {
         "label": "Real-ESRGAN x4 Anime (Anime / Illustration)",
         "file": "RealESRGAN_x4plus_anime_6B.pth",
-        "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.3/RealESRGAN_x4plus_anime_6B.pth",
+        "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth",
         "netscale": 4,
-        "model_class": "SRVGGNetCompact",
-        "params": dict(num_in_ch=3, num_out_ch=3, num_feat=64, num_conv=16, upscale=4, act_type="prelu"),
+        "params": dict(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=6, num_grow_ch=32, scale=4),
         "default_tile": 256,
         "description": "Optimized for anime, cartoons, line art.",
     },
@@ -70,7 +56,6 @@ MODEL_REGISTRY = {
         "file": "RealESRGAN_x2plus.pth",
         "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth",
         "netscale": 2,
-        "model_class": "RRDBNet",
         "params": dict(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=2),
         "default_tile": 256,
         "description": "Native 2x model, sharper for small boosts.",
@@ -130,7 +115,10 @@ def ensure_weights(model_key: str) -> Path:
         with urllib.request.urlopen(cfg["url"], timeout=60) as response, open(
             tmp, "wb"
         ) as handle:
+            expected_size = response.headers.get("Content-Length")
             shutil.copyfileobj(response, handle, 1024 * 256)
+            if expected_size and handle.tell() != int(expected_size):
+                raise OSError(f"{cfg['file']} download incomplete")
         if tmp.stat().st_size < 1_000_000:
             raise OSError(f"{cfg['file']} download looks truncated")
         tmp.replace(dest)
@@ -167,17 +155,14 @@ def _redirect_runtime_downloads() -> None:
 
 def _build_torch_model(model_key: str, device: str, fp16: bool):
     """Build RealESRGANer instance (cached per model+device+fp16)."""
+    _prepare_torchvision()
     from basicsr.archs.rrdbnet_arch import RRDBNet
-    from basicsr.archs.srvgg_arch import SRVGGNetCompact
     from realesrgan import RealESRGANer
 
     cfg = MODEL_REGISTRY[model_key]
     weight_path = ensure_weights(model_key)
 
-    if cfg["model_class"] == "RRDBNet":
-        model = RRDBNet(**cfg["params"])
-    else:
-        model = SRVGGNetCompact(**cfg["params"])
+    model = RRDBNet(**cfg["params"])
 
     use_half = bool(fp16 and device == "cuda")
     upsampler = RealESRGANer(
@@ -196,53 +181,89 @@ def _build_torch_model(model_key: str, device: str, fp16: bool):
 def get_upsampler(model_key: str, device: str, fp16: bool):
     key = (model_key, device, fp16)
     if key not in _model_cache:
+        # Jobs run serially. Retain only the active model and its face helper.
+        _model_cache.clear()
         _model_cache[key] = _build_torch_model(model_key, device, fp16)
     return _model_cache[key]
 
 
+class _TiledUpsampler:
+    """Use Real-ESRGAN on padded tiles and assemble uint8 output in host memory.
+
+    The library's own tiler keeps a full floating-point output on the GPU
+    and catches inference errors inside the tile loop. A failed tile must
+    instead fail the entire job so the caller can run a clean fallback.
+    """
+
+    def __init__(self, engine, tile):
+        self.engine = engine
+        self.scale = engine.scale
+        # x2 uses pixel unshuffle, so tile origins must be even.
+        self.tile = tile + tile % 2 if self.scale == 2 else tile
+
+    def _run(self, image):
+        try:
+            return self.engine.enhance(image, outscale=None)[0]
+        finally:
+            # Cached RealESRGANer instances retain these between calls.
+            self.engine.img = self.engine.output = None
+
+    def enhance(self, image, outscale=None):
+        if outscale not in (None, self.scale):
+            raise ValueError("Face and background scales must match")
+        h, w = image.shape[:2]
+        tile, scale = self.tile, self.scale
+        if not tile or max(w, h) <= tile:
+            return self._run(image), "RGB"
+
+        output = np.empty((h * scale, w * scale, 3), dtype=np.uint8)
+        pad = self.engine.tile_pad
+        for y in range(0, h, tile):
+            for x in range(0, w, tile):
+                top, left = max(0, y - pad), max(0, x - pad)
+                bottom, right = min(h, y + tile), min(w, x + tile)
+                patch = image[top:bottom + pad, left:right + pad]
+                result = self._run(patch)
+                output[y*scale:bottom*scale, x*scale:right*scale] = result[
+                    (y-top)*scale:(bottom-top)*scale, (x-left)*scale:(right-left)*scale
+                ]
+        return output, "RGB"
+
+
 def upscale_ai(img_bgr: np.ndarray, model_key: str, tile: int, device: str, fp16: bool,
                face_enhance: bool = False):
-    """Run Real-ESRGAN. Returns (output_bgr, elapsed_s). Raises on failure (caller falls back)."""
+    """Run Real-ESRGAN, propagating any failure to the classical fallback."""
     import torch
-    upsampler = get_upsampler(model_key, device, fp16)
-    # realesrgan renamed this attribute to `tile_size` (older releases used
-    # `tile`). Setting only the old name silently disables tiling, which makes
-    # the model process the whole image at once -> VRAM exhaustion on 4-6 GB
-    # cards and a very slow shared-memory fallback. Set whichever exists (and
-    # both if both do, which is harmless).
-    requested_tile = int(tile or 0)
-    if hasattr(upsampler, "tile_size"):
-        upsampler.tile_size = requested_tile
-    if hasattr(upsampler, "tile"):
-        upsampler.tile = requested_tile
-    # fp16 switch requires rebuild if changed
+    upsampler = _TiledUpsampler(get_upsampler(model_key, device, fp16), tile)
     face_enhancer = None
     if face_enhance:
         from gfpgan import GFPGANer
         _redirect_runtime_downloads()
-        # lazy GFPGAN, reuse bg upsampler. Constructing it may download the
-        # GFPGAN/facexlib weights; keep that out of the reported inference time.
-        gfpgan_key = ("gfpgan", device)
-        if gfpgan_key not in _model_cache:
-            _model_cache[gfpgan_key] = GFPGANer(
+        key = ("gfpgan", device, upsampler.scale)
+        if key not in _model_cache:
+            _model_cache[key] = GFPGANer(
                 model_path="https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth",
-                upscale=4, arch="clean", channel_multiplier=2,
+                upscale=upsampler.scale, arch="clean", channel_multiplier=2,
                 bg_upsampler=upsampler, device=device)
-        face_enhancer = _model_cache[gfpgan_key]
+        face_enhancer = _model_cache[key]
         face_enhancer.bg_upsampler = upsampler
-    t0 = time.time()
+    t0 = time.perf_counter()
     with torch.inference_mode():
         if face_enhancer is not None:
-            _, _, output = face_enhancer.enhance(img_bgr, has_aligned=False,
-                                                 only_center_face=False, paste_back=True)
+            try:
+                output = face_enhancer.enhance(img_bgr, has_aligned=False,
+                                               only_center_face=False, paste_back=True)[2]
+            finally:
+                face_enhancer.face_helper.clean_all()
+                face_enhancer.face_helper.input_img = None
         else:
-            output, _ = upsampler.enhance(img_bgr, outscale=None)
-    return output, time.time() - t0
+            output, _ = upsampler.enhance(img_bgr)
+    return output, time.perf_counter() - t0
 
 
 def upscale_classical(pil_img: Image.Image, scale: float, denoise: float, sharpen: float) -> Image.Image:
     """High-quality non-AI fallback: denoise + Lanczos + unsharp."""
-    img = pil_img.convert("RGB")
+    img = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
     if denoise and denoise > 0:
         arr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
         h = int(np.clip(denoise * 10, 1, 10))
@@ -255,15 +276,12 @@ def upscale_classical(pil_img: Image.Image, scale: float, denoise: float, sharpe
     return img
 
 
-def post_process_bgr(img_bgr: np.ndarray, target_scale: float, netscale: int,
+def post_process_bgr(img_bgr: np.ndarray, target_size: tuple[int, int],
                      denoise: float, sharpen: float) -> np.ndarray:
-    """Resize netscale output to exact target_scale + optional denoise/sharpen."""
+    """Always match the oriented input dimensions times the requested scale."""
     out = img_bgr
-    if abs(target_scale - netscale) > 1e-6:
-        # relative resize
-        h, w = out.shape[:2]
-        factor = target_scale / netscale
-        out = cv2.resize(out, (int(w * factor), int(h * factor)), interpolation=cv2.INTER_LANCZOS4)
+    if out.shape[1::-1] != target_size:
+        out = cv2.resize(out, target_size, interpolation=cv2.INTER_LANCZOS4)
     if denoise and denoise > 0:
         h = int(np.clip(denoise * 10, 1, 10))
         out = cv2.fastNlMeansDenoisingColored(out, None, h, h, 7, 21)

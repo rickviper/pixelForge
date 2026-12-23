@@ -1,170 +1,140 @@
-# PixelForge — AI Image Upscaler (Local GPU Web App)
+# PixelForge
 
-Batch AI upscaling with **Real-ESRGAN** on your local GPU (auto-detects CUDA / MPS / CPU), sequential queue, full metadata + before/after comparison.
+![Python 3.10 to 3.12](docs/badges/python.svg)
+![Real-ESRGAN](docs/badges/engine.svg)
+![CUDA, MPS and CPU](docs/badges/device.svg)
+![2×, 3× and 4× upscaling](docs/badges/scale.svg)
 
-## Get the app
+**Upscale images on your own computer.** Drop a batch into PixelForge, choose a model, then drag the comparison slider to inspect each result. Download individual images or collect the finished batch in a ZIP.
 
-| Way | How | Best for |
-|---|---|---|
-| **Run from source (uv)** | `cd ai-upscaler && ./run.sh` | Development, Linux/macOS/WSL |
-| **Portable Windows app (one click)** | Download `PixelForge.exe` from [Releases](https://github.com/rickviper/pixelForge/releases) — no Python, no terminal. See [Windows portable build](#windows-portable-build-one-click-exe). | Daily use on Windows |
-| **Docker** | `docker compose up --build` → http://localhost:8000 (needs [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/) for GPU; without it runs on CPU). | Clean isolated install |
-| **Zip bundle** | `./package.sh [version]` → produces `pixelforge-upscaler-vX.zip`. Unzip anywhere, then `./run.sh`. Weights auto-download on first upscale. | Sharing / moving to another PC |
+![PixelForge workspace with the pixel-art forge, upload area, queue and image settings](docs/screenshots/workspace.png)
 
-> **No `pip install` / `uvx` CLI**: This project is a web app with a desktop launcher, not a library. There is no `console_scripts` entry point — run it via `./run.sh` (source), `docker compose up`, or the portable `.exe`.
+[Windows](#windows-quick-start) · [Run from source](#run-from-source) · [Model guide](#choose-a-model) · [Build](#build-the-windows-app) · [API](#local-api) · [Testing](docs/testing.md)
 
-## Features
+## Windows quick start
 
-- **Models** (4 built-in, auto-downloaded on first use):
-  - Real-ESRGAN x4plus — general photos, best all-round
-  - Real-ESRNet x4plus — faithful, less hallucination
-  - Real-ESRGAN x4plus Anime — anime, cartoons, line art
-  - Real-ESRGAN x2plus — native 2×, cleaner for small boosts
-- **Scale**: 2× / 3× / 4× (resampled exactly even if native netscale differs)
-- **VRAM control**: tile 0 / 128 / 256 / 400 / 512 (clamped 0–1024), FP16 toggle — use 128–256 on 4 GB cards
-- **Extras**: GFPGAN face enhance, denoise slider (0–1), sharpen slider (0–1), output PNG / JPEG / WEBP + quality, keep EXIF, transparency preserved (PNG/WEBP), DPI kept (PNG/JPEG)
-- **Batch**: multi-upload drag & drop, processed **one-by-one** with per-file status (single GPU worker)
-- **Details per image**: original vs upscaled size, resolution, MP, aspect, mode, format, DPI, file sizes, model, engine/device, inference time
-- **Compare slider** before/after, individual download + **Download-all ZIP**
-- **Fallback**: if AI weights/torch fail, auto-falls back to classical Lanczos + denoise so the app never breaks
-- **PWA**: installable from browser (manifest + service worker), works offline for UI
+1. Extract the **whole portable folder** from a [Windows release](https://github.com/rickviper/pixelForge/releases) or [build it locally](#build-the-windows-app). Keep `_internal` next to `PixelForge.exe`.
+2. Double-click **PixelForge.exe**. The launcher starts a loopback server and opens WebView2 or your default browser.
+3. Choose **Browse files** or drop images onto the landscape. Select **Auto** for device-based settings, then choose **Upscale queue**.
+4. Open **Compare** to check dimensions, format, file size, processing time and the engine that ran. Move the divider with the mouse, touch or arrow keys. Press Escape to close.
+5. Save a single image or use **Download ZIP** when the batch finishes.
+
+The portable build includes the Photo model. Other models and optional face restoration weights download on first use. Processing stays local. You can work offline once the required weights are cached.
+
+## See the result
+
+The screenshot below shows the app's original 400 × 168 landscape enlarged to 1600 × 672 with the Photo model on an NVIDIA RTX 2050.
+
+![Before and after slider comparing the original valley illustration with its 4× output, alongside image metadata](docs/screenshots/comparison.png)
+
+<details>
+<summary>Mobile layout with a completed image</summary>
+
+<img src="docs/screenshots/mobile.png" width="340" alt="PixelForge on a phone with a completed image, Compare button and settings below the queue">
+
+</details>
+
+## Choose a model
+
+| Model | Native scale | Good starting point for |
+| --- | --- | --- |
+| Photo | 4× | General photography and landscapes |
+| Faithful | 4× | Photos where preserving original textures matters |
+| Anime | 4× | Illustrations, line art and animation frames |
+| Clean | 2× | Smaller enlargements with less intermediate work |
+| Classical mode | Direct resize | Fast Lanczos previews without a neural network |
+
+- **Scale** multiplies both dimensions. A 4× enlargement has 16 times the pixels. AI models run at native scale before PixelForge resizes to your requested dimensions.
+- **GPU memory** depends on tile size and the model. On a 4 GB CUDA GPU, start with 256 px and FP16. Try 128 px if memory is tight. Disabling tiling processes the entire image at once.
+- **Face enhance** uses GFPGAN and may change facial details. Allow extra time and disk space for the first download.
+- **Output** supports lossless PNG, JPEG and WebP. PNG and WebP preserve transparency. JPEG uses a white background. Quality applies to JPEG and WebP.
+- **Keep EXIF** is off by default. Enable it only when you want to retain metadata, which can include GPS coordinates. PixelForge applies image orientation before resizing.
+- **Batch behavior** is sequential. Settings are captured at the start. Files added mid-batch wait for the next run. Run the queue again to retry failures without repeating completed jobs. A classical fallback is labeled in the queue and explained in Compare.
+
+### Limits and local files
+
+Each upload can be up to 50 MiB and 80 megapixels. Final output is limited to 200 megapixels. If the native AI result would exceed that limit but the requested output fits, PixelForge uses classical resizing. WebP dimensions cannot exceed 16,383 pixels per side.
+
+The portable app stores results in `PixelForge-Data/outputs/`, model files in `weights/` under the same data directory and diagnostics in `logs/pixelforge.log`. If the portable folder is read-only, the launcher falls back to `%LOCALAPPDATA%\PixelForge`. Clearing the queue leaves saved files on disk. Old batch ZIPs are cleaned up when another archive is created.
 
 ## Run from source
 
+Use Python 3.10–3.12 and [uv](https://docs.astral.sh/uv/). Run the commands from the directory containing `pyproject.toml`. The frontend is served by FastAPI and needs no Node build.
+
 ```bash
-cd ai-upscaler
-chmod +x run.sh
-./run.sh
-# open http://localhost:8000
+uv sync
+uv run --no-sync uvicorn backend.app:app --host 127.0.0.1 --port 8000
 ```
 
-`run.sh` will:
-1. Install `uv` if missing
-2. Sync Python dependencies (`uv sync`)
-3. Install CUDA PyTorch if `nvidia-smi` is present (otherwise CPU torch)
-4. Start Uvicorn on `http://localhost:8000` with `--reload`
+Open [localhost:8000](http://localhost:8000). On Linux, macOS or WSL, `bash run.sh` also handles setup. The browser can install the app as a PWA. The interface and guide are available offline after the first successful load. Upscaling still requires the local server.
 
-### Desktop launcher (native window, same server)
+For a native desktop window, run the following instead.
 
 ```bash
 uv sync --extra desktop
-uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
-uv run python desktop.py
+uv run --no-sync python desktop.py
 ```
 
-Options (also work on the built `PixelForge.exe`):
+For NVIDIA acceleration, install matching [PyTorch and torchvision wheels](https://pytorch.org/get-started/locally/) in the same environment after syncing. Check the device indicator and the engine in Compare to confirm what actually ran.
 
-```bash
-python desktop.py --selftest              # check server + device, then exit
-python desktop.py --selftest-upscale      # also run one CUDA upscale
-python desktop.py --no-window             # headless server only
-python desktop.py --no-browser            # suppress browser fallback
-python desktop.py --port 8000             # fixed port
-python desktop.py --data-dir D:\PFData    # custom writable data folder
-```
+### Docker and source packages
 
-## Windows portable build (one-click `.exe`)
+`docker compose up --build` starts the app on [localhost:8000](http://localhost:8000). The supplied Compose configuration requests an NVIDIA GPU and needs the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/). Weights and outputs persist in host directories.
 
-The packaged app is a normal folder containing `PixelForge.exe`, the Python
-runtime, CUDA PyTorch, the frontend (with vendored offline assets), and the
-Real-ESRGAN x4plus weights. Double-clicking the exe starts the local server and
-opens a native WebView2 window — no terminal, no second process to start.
+`bash package.sh 1.0.0` makes a lightweight source ZIP without downloaded weights, user outputs or the Python environment.
 
-Downloads in the native window use the standard Windows **Save As** dialog
-(pywebview disables downloads by default; the launcher enables them at
-startup). If a download button ever does nothing, check that
-`logs/pixelforge.log` contains `Native downloads enabled: True`.
+## Build the Windows app
 
-### Build it
-
-From Windows (PowerShell 7 / Windows PowerShell 5.1):
+In PowerShell with uv installed, run the following from the source folder.
 
 ```powershell
-# One-time: install uv if needed -> https://astral.sh/uv
-powershell -NoProfile -ExecutionPolicy Bypass -File .\build_windows.ps1
+.\build_windows.ps1
 ```
 
-From WSL/Linux, the helper copies the project to a real Windows folder, builds
-there, and copies the portable folder back:
+The script creates a Python 3.12 environment, installs CUDA PyTorch, packages the app with PyInstaller and runs a CUDA upscale. The default wheel index is `cu130`. Set `TORCH_INDEX` to use a different compatible index. If you already prepared `.venv-win`, use `.\build_windows.ps1 -SkipInstall`.
+
+| Build artifact | Location |
+| --- | --- |
+| Windows portable app | `dist/PixelForge/PixelForge.exe` |
+| CUDA self-test report | `dist/selftest-data/selftest.json` |
+| WSL helper output after `bash build_windows.sh` | `dist/PixelForge-Windows/` |
+
+The build is unsigned. Keep the executable and runtime together. In a portable folder, these commands are useful for checking a deployment or running without a window.
+
+```powershell
+.\PixelForge.exe --selftest
+.\PixelForge.exe --selftest-upscale --data-dir .\test-data
+.\PixelForge.exe --no-window --no-browser --port 8000
+```
+
+## Local API
+
+| Request | Result |
+| --- | --- |
+| `GET /api/ping` | Liveness, process ID and version |
+| `GET /api/system` | Device capabilities and available models |
+| `POST /api/upscale` | Multipart upload, input and output details, engine, download link and any fallback note |
+| `GET /api/download/{fname}` | Image or ZIP download |
+| `POST /api/batch-zip` | JSON body with a `files` array of raw `download_file` values, returning `zip_url` |
 
 ```bash
-./build_windows.sh
+curl -F "file=@photo.png" -F "scale=2" -F "output_format=WEBP" http://127.0.0.1:8000/api/upscale
 ```
 
-Build output:
+The example targets the standalone server. Additional form fields include `model`, `tile`, `use_fp16`, `face_enhance`, `jpeg_quality`, `denoise`, `sharpen`, `keep_exif` and `force_classical`.
 
-```
-dist/PixelForge-Windows/
-  PixelForge.exe          <- double-click this
-  _internal/              <- Python + torch/CUDA + frontend + weights
-  RUNNING.txt
-```
+Desktop POST requests require the per-launch `X-PixelForge-Token`. The UI sends it automatically. Keep `instance.json` private. The standalone web server has no authentication and is intended for local use.
 
-Notes:
+## Performance and verification
 
-- The first build downloads several GB of CUDA wheels and takes a while. The
-  finished folder is about 3.3 GB (unavoidable with a bundled CUDA torch).
-- Use `TORCH_INDEX=https://download.pytorch.org/whl/cu130` (default) or another
-  CUDA wheel index matching your NVIDIA driver. For a CPU-only build, install
-  CPU torch first and run `.\build_windows.ps1 -SkipInstall` (not recommended on
-  the RTX 2050).
-- The build script runs a real GPU self-test (`--selftest-upscale`) and writes
-  `dist/selftest-data/selftest.json`.
-- WebView2 is preinstalled on Windows 11 and current Windows 10. If it is
-  missing, the exe automatically opens the default browser instead.
-- The build is unsigned, so SmartScreen may warn on first launch: *More info →
-  Run anyway*.
+On one Windows RTX 2050 laptop, the previous and revised portable builds produced identical decoded pixels for a 4× classical PNG and a tiled Photo 4× CUDA sample. These local measurements describe those fixtures only.
 
-### Where the app stores data
+| Measurement | Previous | Revised |
+| --- | ---: | ---: |
+| Queue rows inserted for 50 files | 2,550 | 50 |
+| Browser resource bytes on initial load, excluding HTML | 1,112,016 | 102,111 |
+| Median classical 4× PNG request, 384 × 384 RGB input, five runs | 370 ms | 204 ms |
 
-The portable build keeps everything next to the exe in `PixelForge-Data\`:
-`outputs/`, `weights/`, `logs/pixelforge.log`, `webview/`, and (for other
-models) `gfpgan/` / `facexlib/` weight caches. If that folder is read-only, it
-falls back to `%LOCALAPPDATA%\PixelForge`.
+The faster PNG encoder produced a 0.18% larger file in that comparison. Tiled AI processing now assembles the result in host memory and releases GPU tile buffers between calls.
 
-Only the x4plus photo weight is bundled. The other three Real-ESRGAN models and
-the optional GFPGAN face model download automatically on first use (internet
-required once); afterwards the app is fully offline. The first face-enhance job
-additionally fetches ~520 MB of GFPGAN/facexlib weights (cached in
-`PixelForge-Data\gfpgan\weights\`), so allow a few minutes for that one job.
-
-## Docker
-
-```bash
-docker compose up --build
-# http://localhost:8000
-```
-
-GPU support requires [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/) on the host. Without it, the container runs on CPU.
-
-Volumes (persisted on host):
-- `./weights` — Real-ESRGAN models (~65 MB each)
-- `./gfpgan` — GFPGAN/facexlib cache (~520 MB on first face enhance)
-- `./outputs` — upscaled results
-- `./uploads` — temporary uploads
-
-## API
-
-- `GET /api/system` → device (cuda/mps/cpu, GPU name, VRAM, torch), model list
-- `POST /api/upscale` (multipart: `file` + model/scale/tile/use_fp16/face_enhance/output_format/jpeg_quality/denoise/sharpen/keep_exif/force_classical) → JSON with original/upscaled metadata, `download_url` (percent-encoded) and `download_file` (raw on-disk name for `batch-zip`). EXIF is kept for PNG/JPEG/WEBP; the Orientation tag is removed after rotation is applied.
-- `GET /api/download/{fname}`
-- `POST /api/batch-zip` `{files:[...]}` → `{zip_url}`
-
-Desktop builds (`PixelForge.exe`) additionally require the per-launch
-`X-PixelForge-Token` header on mutating endpoints; the bundled UI sends it
-automatically. The token and port are in `PixelForge-Data\instance.json`.
-Dev/server mode (no launcher) needs no token.
-
-## Notes
-
-- Weights auto-download on first use into `weights/` (~65 MB each).
-- Best quality option available locally = CUDA FP16 Real-ESRGAN; CPU is automatic fallback (10–30× slower).
-- For 4 GB VRAM keep tile ≤256 and close other GPU apps. Tile 256 is usually faster than 128 and stays around
-  1.5 GB VRAM; tile 512 can hit the 4 GB limit and get *slower*.
-- Speed: expect roughly 10–15 s per **input megapixel** on a 4 GB laptop GPU (RTX 2050, FP16, tile 256).
-  A "200 KB" JPEG can still be 12 MP — the image card shows the real pixel size. Choosing 2× instead of 4×
-  does not reduce inference time (the model always runs at its native scale; only the final resize differs).
-- Every job writes one line to `logs/pixelforge.log` with input/output size, model, tile, engine and
-  seconds, e.g. `upscale 1600x1200 -> 6400x4800 | model=realesrgan-x4plus scale=4 tile=256 ... 26.4s`.
-- Maximum input: 80 megapixels (≈ 8000×10000) — larger images are rejected with a clear error.
-- File upload limit: 50 MB.
+See [testing and release checks](docs/testing.md) for Python tests, Playwright workflows and CUDA verification. PixelForge uses [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN), [GFPGAN](https://github.com/TencentARC/GFPGAN) and [BasicSR](https://github.com/XPixelGroup/BasicSR).

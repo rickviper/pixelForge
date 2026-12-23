@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="132" height="24" role="img" aria-label="AI Real-ESRGAN">
+  <path fill="#282f49" d="M0 0h29v24H0z"/>
+  <path fill="#85d8ff" d="M29 0h103v24H29z"/>
+  <g font-family="Verdana, sans-serif" font-size="11" text-anchor="middle">
+    <text x="14.5" y="16" fill="white">AI</text>
+    <text x="80.5" y="16" fill="#141725" font-weight="bold">Real-ESRGAN</text>
+  </g>
+</svg>

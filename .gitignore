@@ -10,3 +10,11 @@ uploads/*
 !uploads/.gitkeep
 PixelForge-Data/
 *.zip
+node_modules/
+test-results/
+playwright-report/
+.ruff_cache/
+logs/
+instance.json
+webview/
+selftest.json

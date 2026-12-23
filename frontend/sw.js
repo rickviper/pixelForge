@@ -1,64 +1,63 @@
-/* PixelForge service worker: app shell cached, HTML is network-first so
- * deploys show up immediately (no hard-reload needed).
- * API/uploads/results are never intercepted (always network). */
-const CACHE = 'pixelforge-v4';
-const SHELL = ['/', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
+// Precache only the public web UI. Never cache jobs, downloads or desktop tokens.
+const CACHE = 'pixelforge-v5';
+const SHELL = [
+  '/',
+  '/manifest.webmanifest',
+  '/icons/icon-192.png',
+  '/icons/icon-512.png',
+  '/icons/icon-maskable.png',
+  '/static/app.css',
+  '/static/app.js',
+  '/static/icons.js',
+  '/vendor/forge.woff2',
+  '/vendor/valley.png',
+  '/vendor/inter.css',
+  '/vendor/fonts/inter-400-UcC73FwrK3iLTeHuS_nVMrMxCp50SjIa1ZL7.woff2',
+  '/vendor/fonts/inter-400-UcC73FwrK3iLTeHuS_nVMrMxCp50SjIa25L7SUc.woff2',
+];
 
-self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
-});
-
-self.addEventListener('activate', (e) => {
-  e.waitUntil(
-    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim())
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches
+      .open(CACHE)
+      .then((cache) => cache.addAll(SHELL))
+      .then(() => self.skipWaiting()),
   );
 });
-
-self.addEventListener('message', (e) => {
-  if (e.data && e.data.type === 'SKIP_WAITING') self.skipWaiting();
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((key) => key.startsWith('pixelforge-') && key !== CACHE)
+            .map((key) => caches.delete(key)),
+        ),
+      )
+      .then(() => self.clients.claim()),
+  );
 });
-
-self.addEventListener('fetch', (e) => {
-  const url = new URL(e.request.url);
-  // Never cache API, uploads or results — always network.
-  if (url.pathname.startsWith('/api/')) return;
-  if (e.request.method !== 'GET') return;
-  // Only handle same-origin requests; let CDNs (tailwind/lucide/fonts) use browser cache.
-  if (url.origin !== self.location.origin) return;
-
-  const isHTML =
-    e.request.mode === 'navigate' ||
-    url.pathname === '/' ||
-    url.pathname.endsWith('.html') ||
-    url.pathname === '/manifest.webmanifest' ||
-    url.pathname === '/sw.js';
-
-  if (isHTML) {
-    // Network-first: always try fresh HTML/shell, fall back to cache offline.
-    e.respondWith(
-      fetch(e.request, { cache: 'no-store' }).then((res) => {
-        if (res.ok) {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(e.request, copy));
-        }
-        return res;
-      }).catch(() => caches.match(e.request).then((hit) => hit || caches.match('/')))
-    );
+self.addEventListener('fetch', (event) => {
+  const url = new URL(event.request.url);
+  if (
+    event.request.method !== 'GET' ||
+    url.origin !== self.location.origin ||
+    !SHELL.includes(url.pathname)
+  )
     return;
-  }
-
-  // Static assets (icons, etc.): stale-while-revalidate.
-  e.respondWith(
-    caches.match(e.request).then((hit) => {
-      const network = fetch(e.request).then((res) => {
-        if (res.ok) {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(e.request, copy));
+  // Always prefer the current HTML. Updates must never reload an active queue.
+  event.respondWith(
+    (async () => {
+      const cache = await caches.open(CACHE);
+      if (url.pathname === '/') {
+        try {
+          return await fetch(event.request);
+        } catch {
+          return (await cache.match('/')) || Response.error();
         }
-        return res;
-      }).catch(() => hit);
-      return hit || network;
-    })
+      }
+      return (await cache.match(url.pathname)) || fetch(event.request);
+    })(),
   );
 });

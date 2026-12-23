@@ -1,4 +1,12 @@
 .venv/
+.venv-win/
+build/
+dist/
+PixelForge-Data/
+node_modules/
+test-results/
+.ruff_cache/
+docs/
 __pycache__/
 *.pyc
 .git/
