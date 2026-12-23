@@ -1,5 +1,6 @@
 """FastAPI backend for AI Image Upscaler."""
 from __future__ import annotations
+
 import hmac
 import json
 import logging
@@ -14,15 +15,19 @@ from urllib.parse import quote
 
 import cv2
 import numpy as np
-from PIL.ImageOps import exif_transpose
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Depends
+from fastapi import Depends, FastAPI, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
+from PIL.ImageOps import exif_transpose
 
 from .upscaler_engine import (
-    MODEL_REGISTRY, get_device_info, upscale_ai, upscale_classical, post_process_bgr,
+    MODEL_REGISTRY,
+    get_device_info,
+    post_process_bgr,
+    upscale_ai,
+    upscale_classical,
 )
 
 BASE = Path(__file__).resolve().parent.parent
@@ -45,7 +50,7 @@ MAX_OUTPUT_PIXELS = 200_000_000
 
 # One line per job: makes "why is this slow?" answerable from the log without
 # the API response or the UI.
-_job_log = logging.getLogger("pixelforge.jobs")
+logger = logging.getLogger("pixelforge.jobs")
 
 app = FastAPI(title="AI Image Upscaler", version="1.0.0")
 # In the packaged app everything is same-origin. Only the dev web server needs
@@ -88,15 +93,21 @@ def _public_name(disk_name: str) -> str:
     return m.group(1) if m else disk_name
 
 
+def _read_dpi(pil: Image.Image) -> tuple[float, float] | None:
+    """Ignore malformed metadata and values outside JPEG's 16-bit density range."""
+    value = pil.info.get("dpi")
+    if not isinstance(value, (tuple, list)) or len(value) != 2:
+        return None
+    try:
+        x, y = map(float, value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return (x, y) if 0 < x <= 65535 and 0 < y <= 65535 else None
+
+
 def _image_info(pil: Image.Image, nbytes: int, fname: str, fmt: str | None = None) -> dict:
     w, h = pil.size
-    dpi = None
-    try:
-        dpi_info = pil.info.get("dpi")
-        if dpi_info:
-            dpi = f"{round(dpi_info[0])}x{round(dpi_info[1])} DPI"
-    except Exception:
-        pass
+    dpi = _read_dpi(pil)
     megapixels = round(w * h / 1e6, 2)
     return {
         "filename": fname,
@@ -106,7 +117,7 @@ def _image_info(pil: Image.Image, nbytes: int, fname: str, fmt: str | None = Non
         "aspect": f"{w/h:.2f}:1" if h else "?",
         "mode": pil.mode,
         "format": fmt or (pil.format or Path(fname).suffix.replace('.', '').upper() or "PNG"),
-        "dpi": dpi or "—",
+        "dpi": f"{round(dpi[0])}x{round(dpi[1])} DPI" if dpi else "—",
         "bytes": nbytes,
         "kb": round(nbytes / 1024, 1),
         "mb": round(nbytes / 1024 / 1024, 2),
@@ -263,7 +274,7 @@ _UPSCALE_LOCK = threading.Lock()
 @app.post("/api/upscale")
 @_single_job
 def upscale(
-    file: UploadFile = File(...),
+    file: UploadFile,
     model: str = Form("realesrgan-x4plus"),
     scale: float = Form(4.0),
     tile: int = Form(256),
@@ -288,8 +299,8 @@ def upscale(
     stream.seek(0)
     try:
         orig_pil = Image.open(stream)
-    except Exception:
-        raise HTTPException(400, "Not a valid image (use PNG/JPG/WEBP)")
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise HTTPException(400, "Not a valid image (use PNG/JPG/WEBP)") from exc
 
     max_pixels = MAX_INPUT_PIXELS
     if orig_pil.width * orig_pil.height > max_pixels:
@@ -305,8 +316,8 @@ def upscale(
         raise HTTPException(400, "WebP dimensions cannot exceed 16383 pixels. Use PNG or JPEG.")
     try:
         orig_pil.load()
-    except Exception:
-        raise HTTPException(400, "Not a valid image (use PNG/JPG/WEBP)")
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise HTTPException(400, "Not a valid image (use PNG/JPG/WEBP)") from exc
 
     source_format = orig_pil.format
 
@@ -315,8 +326,8 @@ def upscale(
     # Orientation tag so viewers will not rotate the result a second time.
     try:
         exif_transpose(orig_pil, in_place=True)
-    except Exception:
-        pass
+    except (OSError, ValueError, TypeError, SyntaxError, KeyError, IndexError):
+        logger.warning("Ignoring malformed EXIF orientation", exc_info=True)
 
     orig_info = _image_info(
         orig_pil, size, file.filename or "image", fmt=source_format
@@ -327,13 +338,7 @@ def upscale(
     if keep_exif and "exif" in orig_pil.info:
         exif_bytes = orig_pil.info["exif"]
 
-    dpi = None
-    try:
-        dpi_value = orig_pil.info.get("dpi")
-        if dpi_value and len(dpi_value) >= 2 and dpi_value[0] and dpi_value[1]:
-            dpi = (float(dpi_value[0]), float(dpi_value[1]))
-    except Exception:
-        dpi = None
+    dpi = _read_dpi(orig_pil)
 
     # Preserve transparency (PNG/WEBP logos, stickers, cut-outs).
     alpha = None
@@ -386,12 +391,7 @@ def upscale(
             if face_enhance:
                 method += "+gfpgan"
         except Exception as e:
-            # Keep the full traceback in the desktop log; the API response only
-            # needs the short note. Frozen-build failures are otherwise very
-            # hard to diagnose from selftest.json alone.
-            import traceback as _traceback
-
-            _traceback.print_exc()
+            logger.exception("AI engine failed, using classical fallback")
             err_note = f"AI engine failed ({type(e).__name__}: {str(e)[:200]}), used classical fallback."
             out_pil = None
         finally:
@@ -450,7 +450,7 @@ def upscale(
     download_url = f"/api/download/{quote(disk_name, safe='')}"
 
     mp = orig_info["width"] * orig_info["height"] / 1e6
-    _job_log.info(
+    logger.info(
         "upscale %dx%d -> %dx%d | model=%s scale=%s tile=%s fp16=%s face=%s "
         "| %s in %.2fs total=%.2fs (%.2f MP/s)",
         orig_info["width"], orig_info["height"],

@@ -64,7 +64,16 @@ class ApiTests(unittest.TestCase):
                 self.assertEqual(output.getexif().get(315), "Example" if keep else None)
                 self.assertEqual(round(output.info["dpi"][0]), 200)
 
+    def test_malformed_dpi_is_ignored(self):
+        image = Image.new("RGB", (2, 2))
+        for value in [(72,), (float("nan"), 72), (72, float("inf")), ("bad", 96), (72, -1)]:
+            with self.subTest(value=value):
+                image.info["dpi"] = value
+                self.assertIsNone(api._read_dpi(image))
+                self.assertEqual(api._image_info(image, 0, "test.png")["dpi"], "—")
+
     def test_invalid_upload_and_auth(self):
+        self.assertEqual(self.client.post("/api/upscale").status_code, 422)
         self.assertEqual(self.upload(b"invalid").status_code, 400)
         with patch.object(api, "DESKTOP", True), patch.object(api, "DESKTOP_TOKEN", "test"):
             self.assertEqual(self.upload(b"invalid").status_code, 403)
@@ -116,7 +125,7 @@ class ApiTests(unittest.TestCase):
         Image.new("RGB", (11, 13)).save(buf, "PNG")
         with (
             patch.object(api, "upscale_ai", side_effect=RuntimeError("tile failed")),
-            patch("traceback.print_exc"),
+            self.assertLogs("pixelforge.jobs", level="ERROR"),
         ):
             result = self.upload(buf.getvalue(), force_classical=False, scale=3).json()
         self.assertIn("tile failed", result["fallback_note"])

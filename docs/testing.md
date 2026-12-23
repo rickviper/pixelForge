@@ -7,8 +7,9 @@ PixelForge is a local desktop and web app. The highest risks are incorrect outpu
 With the Python dependencies installed, run these commands from the source folder.
 
 ```bash
-python -m unittest discover -s tests
+python -m pip install ruff==0.17.8
 ruff check backend desktop.py tests
+python -m unittest discover -s tests
 ```
 
 The API tests use temporary files. Tiling tests check odd sizes, edge pixels, failed tiles and cache eviction with a deterministic model. The standard suite requires no GPU or model downloads.
@@ -19,7 +20,7 @@ Start a separate local server with an empty output directory.
 PIXELFORGE_OUTPUTS_DIR="$(mktemp -d)" python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000
 ```
 
-In another terminal, run the browser tests. Node and Playwright are development tools only.
+In another terminal, run the browser tests. Node 24 LTS and Playwright are development tools only.
 
 ```bash
 npm install --no-save --no-package-lock playwright

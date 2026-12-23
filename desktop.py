@@ -24,8 +24,10 @@ import time
 import traceback
 import urllib.request
 import webbrowser
+from contextlib import ExitStack
+from http.client import HTTPException
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 APP_NAME = "PixelForge"
 APP_VERSION = "1.0.0"
@@ -66,11 +68,11 @@ def _is_writable(path: Path) -> bool:
         probe.write_text("ok", encoding="utf-8")
         probe.unlink()
         return True
-    except Exception:
+    except OSError:
         return False
 
 
-def resolve_data_dir(override: Optional[str]) -> Path:
+def resolve_data_dir(override: str | None) -> Path:
     """Pick a writable folder for outputs, weights, logs and caches.
 
     Portable builds keep everything next to the executable. If that folder is
@@ -121,7 +123,10 @@ def setup_logging(data_dir: Path) -> Path:
     # them to the log so stray library prints never crash the process.
     stderr_was_none = sys.stderr is None
     if sys.stdout is None or sys.stderr is None:
-        stream = open(log_file, "a", encoding="utf-8", buffering=1)
+        # Keep the redirected streams alive until the desktop process exits.
+        streams = ExitStack()
+        stream = streams.enter_context(log_file.open("a", encoding="utf-8", buffering=1))
+        atexit.register(streams.close)
         if sys.stdout is None:
             sys.stdout = stream
         if sys.stderr is None:
@@ -136,8 +141,10 @@ def setup_logging(data_dir: Path) -> Path:
                 log_file, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8"
             )
         )
-    except Exception:
-        pass
+    except OSError as exc:
+        print(f"Cannot open rotating log: {exc}", file=sys.stderr)
+        if stderr_was_none:
+            handlers.append(logging.StreamHandler(sys.stderr))
     # Avoid logging every line twice when stderr was redirected to the same file.
     if sys.stderr is not None and not stderr_was_none:
         handlers.append(logging.StreamHandler(sys.stderr))
@@ -164,8 +171,8 @@ def show_error(message: str) -> None:
             import ctypes
 
             ctypes.windll.user32.MessageBoxW(0, message, APP_NAME, 0x10)
-        except Exception:
-            pass
+        except (AttributeError, OSError):
+            log.exception("Could not show the Windows error dialog")
 
 
 # ---------------------------------------------------------------------------
@@ -181,7 +188,10 @@ def http_json(url: str, timeout: float = 2.0) -> dict[str, Any]:
     # Bypass system/env proxies: a corporate proxy must never intercept or
     # delay requests to our own loopback server.
     with _LOCAL_OPENER.open(url, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
+        payload = json.loads(response.read().decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise HTTPException("Expected a JSON object from the local server")
+        return payload
 
 
 def wait_for_server(
@@ -189,8 +199,8 @@ def wait_for_server(
     timeout: float = 180.0,
     *,
     server: Any = None,
-    server_errors: Optional[list[BaseException]] = None,
-    thread: Optional[threading.Thread] = None,
+    server_errors: list[BaseException] | None = None,
+    thread: threading.Thread | None = None,
 ) -> dict[str, Any]:
     """Poll /api/ping until the local backend answers.
 
@@ -200,7 +210,7 @@ def wait_for_server(
     """
     url = f"http://{HOST}:{port}/api/ping"
     deadline = time.monotonic() + timeout
-    last_error: Optional[BaseException] = None
+    last_error: BaseException | None = None
     while time.monotonic() < deadline:
         if server_errors:
             raise RuntimeError(f"Backend server failed to start: {server_errors[0]!r}")
@@ -212,27 +222,30 @@ def wait_for_server(
             payload = http_json(url, timeout=3.0)
             if payload.get("app") == "pixelforge" and payload.get("pid") == os.getpid():
                 return payload
-        except Exception as exc:  # connection refused while starting
+        except (OSError, HTTPException, ValueError) as exc:
             last_error = exc
         time.sleep(0.15)
     raise RuntimeError(f"PixelForge server did not start in time ({last_error})")
 
 
-def read_instance(data_dir: Path) -> Optional[dict[str, Any]]:
+def read_instance(data_dir: Path) -> dict[str, Any] | None:
     """Return the running instance if one is already serving this data folder."""
     path = data_dir / "instance.json"
     if not path.exists():
         return None
     try:
         info = json.loads(path.read_text(encoding="utf-8"))
-        if info.get("app") != APP_NAME:
+        if not isinstance(info, dict) or info.get("app") != APP_NAME:
             return None
-        payload = http_json(f"http://{HOST}:{int(info['port'])}/api/ping", timeout=0.75)
+        port = info.get("port")
+        if not isinstance(port, int) or not 1 <= port <= 65535:
+            return None
+        payload = http_json(f"http://{HOST}:{port}/api/ping", timeout=0.75)
         if (payload.get("app") == "pixelforge" and payload.get("desktop")
                 and payload.get("pid") == info.get("pid") and info.get("token")):
             return info
-    except Exception:
-        pass
+    except (OSError, HTTPException, ValueError):
+        log.debug("Previous desktop instance unavailable", exc_info=True)
     return None
 
 
@@ -261,10 +274,12 @@ def clear_instance(data_dir: Path, token: str) -> None:
     path = data_dir / "instance.json"
     try:
         info = json.loads(path.read_text(encoding="utf-8"))
-        if info.get("token") == token:
-            path.unlink()
-    except Exception:
-        pass
+        if isinstance(info, dict) and info.get("token") == token:
+            path.unlink(missing_ok=True)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        log.warning("Could not clear desktop instance file", exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -295,9 +310,10 @@ class DesktopApi:
                 method="POST",
                 headers={"X-PixelForge-Token": self._token},
             )
-            _LOCAL_OPENER.open(request, timeout=2).read()
-        except Exception:
-            pass
+            with _LOCAL_OPENER.open(request, timeout=2) as response:
+                response.read()
+        except (OSError, HTTPException, ValueError):
+            log.warning("Local server did not confirm shutdown", exc_info=True)
         self._shutdown_event.set()
         return True
 
@@ -323,7 +339,7 @@ def _watch_shutdown(webview_module: Any, shutdown_event: threading.Event) -> Non
             try:
                 window.destroy()
             except Exception:
-                pass
+                log.debug("Retrying native window close", exc_info=True)
         time.sleep(0.1)
 
 
@@ -387,7 +403,7 @@ def open_native_window(
         return False
 
 
-def wait_forever(shutdown_event: Optional[threading.Event] = None) -> None:
+def wait_forever(shutdown_event: threading.Event | None = None) -> None:
     """Block until Ctrl+C, a UI shutdown request, or process termination."""
     try:
         while shutdown_event is None or not shutdown_event.is_set():
@@ -456,6 +472,7 @@ def run_selftest(port: int, data_dir: Path, upscale: bool, token: str = "") -> i
                     result["error"] = f"AI engine was not used (method={method!r})"
             result["ok"] = not result.get("error")
     except Exception as exc:
+        log.exception("Desktop self-test failed")
         result["error"] = f"{type(exc).__name__}: {exc}"
         result["traceback"] = traceback.format_exc()
 
@@ -469,7 +486,7 @@ def run_selftest(port: int, data_dir: Path, upscale: bool, token: str = "") -> i
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="PixelForge desktop launcher")
     parser.add_argument("--port", type=int, default=0, help="0 = pick a free port")
     parser.add_argument("--data-dir", default=None, help="Writable data folder")
@@ -485,7 +502,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     global DIALOGS_ENABLED
 
     args = parse_args(argv)
@@ -494,7 +511,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     try:
         data_dir = resolve_data_dir(args.data_dir)
-    except Exception as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         show_error(
             "PixelForge could not create its data folder.\n\n"
             f"{args.data_dir or ''}\n\n{type(exc).__name__}: {exc}"
@@ -527,15 +544,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     if existing:
         url = f"http://{HOST}:{int(existing['port'])}/"
         log.info("PixelForge is already running at %s", url)
-        if not args.no_window:
-            if not open_native_window(
-                url,
-                data_dir,
-                str(existing.get("token", "")),
-                int(existing["port"]),
-                threading.Event(),
-            ) and not args.no_browser:
-                webbrowser.open(url)
+        if args.no_window:
+            return 0
+        opened = open_native_window(
+            url, data_dir, str(existing["token"]), existing["port"], threading.Event()
+        )
+        if not opened and not args.no_browser:
+            webbrowser.open(url)
         return 0
 
     log.info("%s %s starting", APP_NAME, APP_VERSION)
@@ -556,8 +571,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         import uvicorn
 
-        from backend.app import SHUTDOWN_EVENT, app as fastapi_app
+        from backend.app import SHUTDOWN_EVENT
+        from backend.app import app as fastapi_app
     except Exception as exc:
+        log.exception("Backend import failed")
         show_error(
             "PixelForge could not load its backend.\n\n"
             f"{type(exc).__name__}: {exc}\n\nLog: {log_file}"
@@ -575,14 +592,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         timeout_graceful_shutdown=5,
     )
     server = uvicorn.Server(config)
-    # The server runs in a worker thread; signal handlers must stay on main.
-    try:
-        server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
-    except Exception:
-        pass
 
     server_errors: list[BaseException] = []
-    server_ready = threading.Event()
 
     def serve() -> None:
         try:
@@ -590,8 +601,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         except BaseException as exc:  # reported to the main thread
             server_errors.append(exc)
             log.exception("Backend server crashed")
-        finally:
-            server_ready.set()
 
     thread = threading.Thread(target=serve, name="pixelforge-server", daemon=True)
     thread.start()
@@ -601,7 +610,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         wait_for_server(
             port, server=server, server_errors=server_errors, thread=thread
         )
-    except Exception as exc:
+    except RuntimeError as exc:
         detail = f"{exc}"
         if server_errors:
             detail += f"\n\n{server_errors[0]}"
@@ -609,10 +618,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "PixelForge could not start its local server.\n\n"
             f"{detail}\n\nLog: {log_file}"
         )
-        try:
-            server.should_exit = True
-        except Exception:
-            pass
+        server.should_exit = True
         return 1
 
     url = f"http://{HOST}:{port}/"
@@ -620,14 +626,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     log.info("Server ready: %s (%.1fs)", url, time.monotonic() - started_at)
 
     def cleanup() -> None:
-        try:
-            server.should_exit = True
-        except Exception:
-            pass
-        try:
-            thread.join(timeout=6)
-        except Exception:
-            pass
+        server.should_exit = True
+        thread.join(timeout=6)
         # Only removes the file when it still belongs to this instance.
         clear_instance(data_dir, token)
 
@@ -658,6 +658,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         show_error(f"PixelForge hit an unexpected error.\n\n{exc}\n\nLog: {log_file}")
         exit_code = 1
     finally:
+        atexit.unregister(cleanup)
         cleanup()
         log.info("%s stopped", APP_NAME)
     return exit_code

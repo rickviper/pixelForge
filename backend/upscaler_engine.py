@@ -1,5 +1,7 @@
 """Upscaler engine: device detection, Real-ESRGAN loading, fallback classical upscale."""
 from __future__ import annotations
+
+import logging
 import os
 import shutil
 import time
@@ -10,11 +12,15 @@ import cv2
 import numpy as np
 from PIL import Image, ImageFilter
 
+log = logging.getLogger(__name__)
+
 
 def _prepare_torchvision():
     """BasicSR imports the old module name. Defer torch until AI is needed."""
     import sys
-    import torchvision.transforms.functional as functional
+
+    from torchvision.transforms import functional
+
     sys.modules.setdefault("torchvision.transforms.functional_tensor", functional)
 
 
@@ -23,13 +29,21 @@ WEIGHTS_DIR = Path(
     or (Path(__file__).resolve().parent.parent / "weights")
 )
 
+
+def _rrdb_params(scale: int, blocks: int = 23) -> dict[str, int]:
+    return {
+        "num_in_ch": 3, "num_out_ch": 3, "num_feat": 64,
+        "num_block": blocks, "num_grow_ch": 32, "scale": scale,
+    }
+
+
 MODEL_REGISTRY = {
     "realesrgan-x4plus": {
         "label": "Real-ESRGAN x4plus (General Photo)",
         "file": "RealESRGAN_x4plus.pth",
         "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
         "netscale": 4,
-        "params": dict(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4),
+        "params": _rrdb_params(4),
         "default_tile": 256,
         "description": "Best all-round. People, landscapes, product shots.",
     },
@@ -38,7 +52,7 @@ MODEL_REGISTRY = {
         "file": "RealESRNet_x4plus.pth",
         "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.1/RealESRNet_x4plus.pth",
         "netscale": 4,
-        "params": dict(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4),
+        "params": _rrdb_params(4),
         "default_tile": 256,
         "description": "More faithful to original, fewer AI details.",
     },
@@ -47,7 +61,7 @@ MODEL_REGISTRY = {
         "file": "RealESRGAN_x4plus_anime_6B.pth",
         "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth",
         "netscale": 4,
-        "params": dict(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=6, num_grow_ch=32, scale=4),
+        "params": _rrdb_params(4, blocks=6),
         "default_tile": 256,
         "description": "Optimized for anime, cartoons, line art.",
     },
@@ -56,7 +70,7 @@ MODEL_REGISTRY = {
         "file": "RealESRGAN_x2plus.pth",
         "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth",
         "netscale": 2,
-        "params": dict(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=2),
+        "params": _rrdb_params(2),
         "default_tile": 256,
         "description": "Native 2x model, sharper for small boosts.",
     },
@@ -74,16 +88,16 @@ def get_device_info() -> dict:
         if hasattr(torch.backends, "mps"):
             try:
                 info["mps_available"] = torch.backends.mps.is_available()
-            except Exception:
-                pass
+            except (AttributeError, OSError, RuntimeError):
+                log.debug("MPS detection failed", exc_info=True)
         if info["cuda_available"]:
             info["device"] = "cuda"
             try:
                 info["gpu_name"] = torch.cuda.get_device_name(0)
                 props = torch.cuda.get_device_properties(0)
                 info["vram_total_mb"] = round(props.total_memory / 1024 / 1024)
-            except Exception:
-                pass
+            except (AssertionError, OSError, RuntimeError):
+                log.debug("CUDA device details unavailable", exc_info=True)
             info["cuda_version"] = getattr(torch.version, "cuda", None)
             info["device_label"] = f"CUDA GPU ({info.get('gpu_name') or 'GPU'})"
             info["half_precision_ok"] = True
@@ -93,7 +107,7 @@ def get_device_info() -> dict:
         else:
             info["device"] = "cpu"
             info["device_label"] = "CPU"
-    except Exception as e:
+    except (ImportError, OSError, RuntimeError, AttributeError) as e:
         info["error"] = str(e)
     return info
 
@@ -140,17 +154,12 @@ def _redirect_runtime_downloads() -> None:
     Both libraries normally download into their installed package directory,
     which may be read-only (and is inside the PyInstaller bundle when frozen).
     """
+    import facexlib.utils.misc as facexlib_misc
+    import gfpgan.utils as gfpgan_utils
+
     root = str(WEIGHTS_DIR.parent)
-    try:
-        import gfpgan.utils as _gfpgan_utils
-        _gfpgan_utils.ROOT_DIR = root
-    except Exception:
-        pass
-    try:
-        import facexlib.utils.misc as _facexlib_misc
-        _facexlib_misc.ROOT_DIR = root
-    except Exception:
-        pass
+    gfpgan_utils.ROOT_DIR = root
+    facexlib_misc.ROOT_DIR = root
 
 
 def _build_torch_model(model_key: str, device: str, fp16: bool):
